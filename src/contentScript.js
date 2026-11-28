@@ -14,7 +14,7 @@
     dragStart: null,
     suppressNextOrbClick: false,
     autoNextHandledForVideoId: null,
-    autoNextTimer: null,
+    autoNextRequest: null,
     activeTab: "queue",
     sleepTimerEnd: null,
     sleepTimerInterval: null,
@@ -25,6 +25,8 @@
     playlistSearch: "",
     playlistVideoSearch: "",
     historySearch: "",
+    historyTitleLookups: new Set(),
+    historyTitleRepairInFlight: false,
     settings: { ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}) }
   };
 
@@ -823,7 +825,7 @@
     }
   }
 
-  async function navigateToVideo(item) {
+  async function navigateToVideo(item, shouldNavigate = () => true) {
     if (!item?.videoId) return;
     const state = await WatchQueueStorage.getState();
     const progress = state.progress?.[item.videoId] || {};
@@ -832,6 +834,7 @@
       lastWatchedSeconds: progress.lastWatchedSeconds ?? item.lastWatchedSeconds ?? 0,
       completed: progress.completed ?? item.completed ?? false
     };
+    if (!shouldNavigate()) return;
     const resumeSeconds = getResumeSeconds(mergedItem);
     const currentVideoId = getCurrentVideoId();
     const video = document.querySelector("video");
@@ -1208,27 +1211,52 @@
     return new Date(timestamp).toLocaleDateString();
   }
 
+  function getCurrentWatchMetadata(videoId) {
+    const watch = document.querySelector("ytd-watch-flexy");
+    const displayedId = watch?.getAttribute("video-id");
+    if (displayedId && displayedId !== videoId) return null;
+    const title = cleanVideoTitle(document.querySelector("ytd-watch-metadata h1")?.textContent || document.title.replace(/ - YouTube$/, ""));
+    if (isBadVideoTitle(title)) return null;
+    return {
+      title,
+      channelName: cleanText(document.querySelector("ytd-watch-metadata #owner ytd-channel-name")?.textContent),
+      thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
+    };
+  }
+
+  async function repairHistoryTitles(entries) {
+    if (WQ.historyTitleRepairInFlight) return;
+    const missing = entries.filter((item) => isBadVideoTitle(item.title) && !WQ.historyTitleLookups.has(item.videoId));
+    if (!missing.length) return;
+
+    WQ.historyTitleRepairInFlight = true;
+    let changed = false;
+    const historyIsOpen = () => WQ.activeTab === "history" && WQ.panel && !WQ.panel.hidden;
+    try {
+      for (const { videoId } of missing) {
+        if (!historyIsOpen()) break;
+        WQ.historyTitleLookups.add(videoId);
+        const metadata = await fetchVideoMetadata(videoId);
+        if (metadata && !isBadVideoTitle(metadata.title)) {
+          await WatchQueueManager.updateVideoMetadata(metadata);
+          changed = true;
+        }
+      }
+    } finally {
+      WQ.historyTitleRepairInFlight = false;
+      if (changed && historyIsOpen()) {
+        const search = WQ.panel.querySelector("[data-action='history-search']");
+        if (search && document.activeElement === search) {
+          search.addEventListener("blur", () => { if (historyIsOpen()) renderPanel(); }, { once: true });
+        } else {
+          await renderPanel();
+        }
+      }
+    }
+  }
+
   function buildHistoryPage(state) {
-    const entries = Object.entries(state.progress || {})
-      .filter(([, entry]) => entry.lastWatchedSeconds > 0 || entry.completed)
-      .map(([videoId, entry]) => {
-        const queueItem = state.queue.find((v) => v.videoId === videoId);
-        const playlistItem = !queueItem ? (state.playlists || []).flatMap((pl) => pl.videos || []).find((v) => v.videoId === videoId) : null;
-        const savedQueueItem = !queueItem && !playlistItem ? (state.savedQueues || []).flatMap((sq) => sq.queue || []).find((v) => v.videoId === videoId) : null;
-        const meta = queueItem || playlistItem || savedQueueItem || {};
-        return {
-          videoId,
-          title: meta.title || `YouTube video ${videoId}`,
-          channelName: meta.channelName || "YouTube",
-          thumbnailUrl: meta.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-          durationText: meta.durationText || "",
-          lastWatchedSeconds: entry.lastWatchedSeconds || 0,
-          durationSeconds: entry.durationSeconds || 0,
-          completed: Boolean(entry.completed),
-          updatedAt: entry.updatedAt || 0
-        };
-      })
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const entries = WatchQueueManager.getWatchHistory(state);
 
     const historyRows = entries.map((item) => {
       const progress = item.durationSeconds ? `${formatTime(item.lastWatchedSeconds)} / ${formatTime(item.durationSeconds)}` : item.lastWatchedSeconds ? `Saved ${formatTime(item.lastWatchedSeconds)}` : "Not started";
@@ -1256,9 +1284,14 @@
   function exportBackup(state) {
     const payload = {
       app: "WatchQueue",
-      version: 3,
+      version: 4,
       exportedAt: new Date().toISOString(),
       queue: state.queue || [],
+      savedQueues: (state.savedQueues || []).map((queue) => queue.id === state.activeQueueId
+        ? { ...queue, queue: state.queue, shuffleOriginalOrder: state.shuffleOriginalOrder }
+        : queue),
+      activeQueueId: state.activeQueueId,
+      shuffleOriginalOrder: state.shuffleOriginalOrder,
       playlists: state.playlists || [],
       progress: state.progress || {},
       settings: state.settings || {}
@@ -1291,13 +1324,7 @@
           showToast("That doesn't look like a WatchQueue backup");
           return;
         }
-        await WatchQueueStorage.updateState((current) => ({
-          ...current,
-          queue: Array.isArray(data.queue) ? data.queue : current.queue,
-          playlists: Array.isArray(data.playlists) ? data.playlists : current.playlists,
-          progress: data.progress && typeof data.progress === "object" ? { ...current.progress, ...data.progress } : current.progress,
-          settings: { ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}), ...(current.settings || {}), ...(data.settings || {}) }
-        }));
+        await WatchQueueManager.importBackup(data);
         await loadSettings();
         await renderWidget();
         if (WQ.panel && !WQ.panel.hidden) await renderPanel();
@@ -1682,17 +1709,10 @@
   }
 
   function executeSleepAction() {
-    // Use YouTube's own player API to pause — this properly sets the player
-    // state so autoplay, queue-next, and ad-resume all respect the pause.
     const video = document.querySelector("video");
-    if (video && !video.paused) video.pause();
     const player = document.querySelector("#movie_player");
-    if (player && typeof player.pauseVideo === "function") {
-      player.pauseVideo();
-    } else {
-      const btn = document.querySelector(".ytp-play-button");
-      if (btn) btn.click();
-    }
+    if (typeof player?.pauseVideo === "function") player.pauseVideo();
+    else video?.pause();
 
     if (settings().sleepCloseTab) {
       showToast("Sleep timer ended — closing tab…");
@@ -1927,6 +1947,7 @@
     }
 
     if (WQ.activeTab === "history") {
+      void repairHistoryTitles(WatchQueueManager.getWatchHistory(state)).catch((error) => console.warn("WatchQueue could not update history titles", error));
       // History search
       const historySearchInput = WQ.panel.querySelector("[data-action='history-search']");
       if (historySearchInput) {
@@ -2349,40 +2370,66 @@
   }
 
   function cancelAutoNextTimer() {
-    if (WQ.autoNextTimer) {
-      clearTimeout(WQ.autoNextTimer);
-      WQ.autoNextTimer = null;
+    const request = WQ.autoNextRequest;
+    WQ.autoNextRequest = null;
+    if (!request) return;
+    clearTimeout(request.timer);
+    if (request.ended && !request.finishing) {
+      void WatchQueueManager.finishPlayback(request.videoId, {
+        advance: false,
+        ended: true,
+        metadata: request.metadata
+      }).catch((error) => console.warn("WatchQueue could not finish playback", error));
     }
   }
 
-  async function scheduleAutoNext(reason = "ended") {
-    const currentId = getCurrentVideoId();
-    if (!currentId || WQ.autoNextHandledForVideoId === currentId || WQ.autoNextTimer) return;
+  async function scheduleAutoNext(video, reason) {
+    const videoId = getCurrentVideoId();
+    if (!videoId || WQ.autoNextHandledForVideoId === videoId) return;
+    if (WQ.autoNextRequest?.videoId === videoId) {
+      if (reason === "ended") WQ.autoNextRequest.ended = true;
+      return;
+    }
+    cancelAutoNextTimer();
+
+    const request = { videoId, ended: reason === "ended", metadata: getCurrentWatchMetadata(videoId), timer: null, finishing: false };
+    WQ.autoNextRequest = request;
+    const finish = async (advance) => {
+      if (WQ.autoNextRequest !== request || getCurrentVideoId() !== videoId) return;
+      request.finishing = true;
+      try {
+        const next = await WatchQueueManager.finishPlayback(videoId, {
+          advance,
+          ended: request.ended || video.ended,
+          metadata: getCurrentWatchMetadata(videoId) || request.metadata
+        });
+        if (WQ.autoNextRequest !== request || getCurrentVideoId() !== videoId) return;
+        if (request.ended || video.ended || next) WQ.autoNextHandledForVideoId = videoId;
+        if (next) {
+          showToast("Playing next queued video…");
+          await navigateToVideo(next, () => WQ.autoNextRequest === request && getCurrentVideoId() === videoId);
+        }
+      } finally {
+        if (WQ.autoNextRequest === request) WQ.autoNextRequest = null;
+      }
+    };
+
     const state = await WatchQueueStorage.getState();
-    if (!state.queueMode) return;
-    // Master toggle: if auto-next is disabled, don't auto-advance
-    if (state.settings?.autoNextEnabled === false) return;
-    const next = WatchQueueManager.getNextVideo(state, currentId);
-    if (!next) return;
-    WQ.autoNextHandledForVideoId = currentId;
+    if (WQ.autoNextRequest !== request || getCurrentVideoId() !== videoId) return;
+    const canAdvance = state.queueMode && state.settings?.autoNextEnabled !== false
+      && (reason === "ended" || state.settings?.autoNextNearEnd !== false)
+      && WatchQueueManager.getNextVideo(state, videoId, state.settings?.autoRemoveWatched);
+    if (!canAdvance) {
+      if (request.ended || video.ended) await finish(false);
+      else WQ.autoNextRequest = null;
+      return;
+    }
+
     const delayMs = Math.max(0, num(state.settings?.autoNextDelaySeconds, 10) * 1000);
     const delaySeconds = Math.round(delayMs / 1000);
     if (delaySeconds > 0) showToast(`Next queued video in ${delaySeconds} second${delaySeconds === 1 ? "" : "s"}…`);
-    WQ.autoNextTimer = setTimeout(async () => {
-      WQ.autoNextTimer = null;
-      if (getCurrentVideoId() !== currentId) return;
-      await WatchQueueManager.markCompleted(currentId);
-      const latestState = await WatchQueueStorage.getState();
-      if (!latestState.queueMode) return;
-      const latestNext = WatchQueueManager.getNextVideo(latestState, currentId);
-      if (latestState.settings?.autoRemoveWatched) await WatchQueueManager.removeVideo(currentId);
-      if (latestNext) {
-        showToast(reason === "near-end" ? "Moving to next queued video…" : "Playing next queued video…");
-        await navigateToVideo(latestNext);
-      } else {
-        await renderWidget();
-        if (WQ.panel && !WQ.panel.hidden) await renderPanel();
-      }
+    request.timer = setTimeout(() => {
+      finish(true).catch((error) => console.warn("WatchQueue could not advance playback", error));
     }, delayMs);
   }
 
@@ -2402,22 +2449,25 @@
 
     video.addEventListener("timeupdate", async () => {
       const videoId = getCurrentVideoId();
-      if (!videoId) return;
+      if (!videoId || WQ.videoListenerAttachedTo !== video) return;
       const now = Date.now();
       if (now - WQ.lastSavedAt >= PROGRESS_SAVE_INTERVAL_MS) {
         WQ.lastSavedAt = now;
-        await WatchQueueManager.saveProgress(videoId, video.currentTime, video.duration);
+        await WatchQueueManager.saveProgress(videoId, video.currentTime, video.duration, getCurrentWatchMetadata(videoId));
+        if (getCurrentVideoId() !== videoId) return;
       }
       const nearEnd = Math.max(3, num(WQ.settings.nearEndSeconds, 10));
-      if (Number.isFinite(video.duration) && video.duration > 20 && video.duration - video.currentTime <= nearEnd) {
-        await scheduleAutoNext("near-end");
-      } else if (WQ.autoNextTimer && Number.isFinite(video.duration) && video.duration - video.currentTime > nearEnd + 5) {
+      if (WQ.settings.autoNextEnabled !== false && WQ.settings.autoNextNearEnd !== false && Number.isFinite(video.duration) && video.duration > 20 && video.duration - video.currentTime <= nearEnd) {
+        await scheduleAutoNext(video, "near-end");
+      } else if (WQ.autoNextRequest && Number.isFinite(video.duration) && video.duration - video.currentTime > nearEnd + 5) {
         cancelAutoNextTimer();
         WQ.autoNextHandledForVideoId = null;
       }
     });
     video.addEventListener("loadedmetadata", () => { const videoId = getCurrentVideoId(); if (videoId) applyResumeTimestampIfNeeded(video, videoId); });
-    video.addEventListener("ended", () => scheduleAutoNext("ended"));
+    video.addEventListener("ended", () => {
+      scheduleAutoNext(video, "ended").catch((error) => console.warn("WatchQueue could not finish playback", error));
+    });
   }
 
   function updateFullscreenVisibility() {
@@ -2470,7 +2520,14 @@
     document.addEventListener("fullscreenchange", updateFullscreenVisibility);
     document.addEventListener("pointerdown", closePanelFromOutside, true);
     window.addEventListener("resize", async () => { const state = await WatchQueueStorage.getState(); positionWidget(state.widgetPosition || getDefaultWidgetPosition()); });
-    window.addEventListener("watchqueue:state-changed", async () => {
+    chrome.storage.onChanged.addListener(async (changes, area) => {
+      if (area !== "local" || !changes.watchQueueState) return;
+      const { oldValue, newValue } = changes.watchQueueState;
+      WQ.settings = { ...window.WATCHQUEUE_DEFAULT_SETTINGS, ...newValue?.settings };
+      if ((newValue?.settings?.autoNextEnabled === false && oldValue?.settings?.autoNextEnabled !== false)
+          || (newValue?.queueMode === false && oldValue?.queueMode !== false)) {
+        cancelAutoNextTimer();
+      }
       if (!WQ.panel || WQ.panel.hidden) return;
       // Settings and history tabs don't need live updates from progress saves
       if (WQ.activeTab === "settings" || WQ.activeTab === "history") return;

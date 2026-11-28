@@ -36,7 +36,7 @@ const WATCHQUEUE_DEFAULT_STATE = {
   settings: { ...WATCHQUEUE_DEFAULT_SETTINGS }
 };
 
-window.WATCHQUEUE_DEFAULT_SETTINGS = WATCHQUEUE_DEFAULT_SETTINGS;
+globalThis.WATCHQUEUE_DEFAULT_SETTINGS = WATCHQUEUE_DEFAULT_SETTINGS;
 
 function isWatchQueueExtensionContextAlive() {
   return Boolean(globalThis.chrome?.runtime?.id && globalThis.chrome?.storage?.local);
@@ -52,7 +52,7 @@ function handleWatchQueueStorageError(error, fallback) {
   return fallback;
 }
 
-window.WatchQueueStorage = {
+globalThis.WatchQueueStorage = {
   async getState() {
     if (!isWatchQueueExtensionContextAlive()) return { ...WATCHQUEUE_DEFAULT_STATE, settings: { ...WATCHQUEUE_DEFAULT_SETTINGS } };
     try {
@@ -64,25 +64,21 @@ window.WatchQueueStorage = {
         settings: { ...WATCHQUEUE_DEFAULT_SETTINGS, ...(stored.settings || {}) }
       };
     } catch (error) {
+      if (typeof window === "undefined") throw error;
       return handleWatchQueueStorageError(error, { ...WATCHQUEUE_DEFAULT_STATE });
     }
   },
 
   async setState(nextState) {
-    if (!isWatchQueueExtensionContextAlive()) return nextState;
-    try {
-      await chrome.storage.local.set({ watchQueueState: nextState });
-      window.dispatchEvent(new CustomEvent("watchqueue:state-changed", { detail: nextState }));
-    } catch (error) {
-      handleWatchQueueStorageError(error, nextState);
-    }
+    if (typeof window !== "undefined") throw new Error("WatchQueue state must be written by the service worker");
+    await chrome.storage.local.set({ watchQueueState: nextState });
     return nextState;
   },
 
   async updateState(updater) {
     const current = await this.getState();
     const next = updater(current);
-    await this.setState(next);
+    if (next !== current) await this.setState(next);
     return next;
   }
 };

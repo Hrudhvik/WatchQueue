@@ -9,7 +9,38 @@ function watchQueueIsBadTitle(value) {
   return !text || /^\d{1,2}:\d{2}(?::\d{2})?$/.test(text) || /^YouTube video\s+[a-zA-Z0-9_-]{6,}$/.test(text) || text.toLowerCase() === "youtube";
 }
 
-window.WatchQueueManager = {
+function mapWatchQueueVideos(state, mapVideo) {
+  const mapCollection = (entry, key) => ({ ...entry, [key]: (entry[key] || []).map(mapVideo) });
+  return {
+    queue: state.queue.map(mapVideo),
+    playlists: (state.playlists || []).map((playlist) => mapCollection(playlist, "videos")),
+    savedQueues: (state.savedQueues || []).map((queue) => mapCollection(queue, "queue"))
+  };
+}
+
+function forgetWatchQueueProgress(state, shouldClear) {
+  const progress = Object.fromEntries(Object.entries(state.progress).filter(([id]) => !shouldClear(id)));
+  const collections = mapWatchQueueVideos(state, (item) => shouldClear(item.videoId)
+    ? { ...item, lastWatchedSeconds: 0, completed: false }
+    : item);
+  return { ...state, ...collections, progress };
+}
+
+function watchQueueProgressFields(item, progress) {
+  return {
+    ...item,
+    lastWatchedSeconds: progress.lastWatchedSeconds ?? item.lastWatchedSeconds,
+    durationSeconds: progress.durationSeconds ?? item.durationSeconds,
+    completed: progress.completed ?? item.completed
+  };
+}
+
+function watchQueueHistoryMetadata(video) {
+  if (!video || watchQueueIsBadTitle(video.title)) return {};
+  return { title: video.title, channelName: video.channelName || "YouTube", thumbnailUrl: video.thumbnailUrl || "" };
+}
+
+globalThis.WatchQueueManager = {
   async addVideo(video) {
     let wasDuplicate = false;
 
@@ -92,7 +123,7 @@ window.WatchQueueManager = {
       queue: [],
       shuffleOriginalOrder: null,
       settings: {
-        ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}),
+        ...(globalThis.WATCHQUEUE_DEFAULT_SETTINGS || {}),
         ...(state.settings || {}),
         shuffleQueue: false
       }
@@ -116,7 +147,7 @@ window.WatchQueueManager = {
           queue: restoredQueue,
           shuffleOriginalOrder: null,
           settings: {
-            ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}),
+            ...(globalThis.WATCHQUEUE_DEFAULT_SETTINGS || {}),
             ...(state.settings || {}),
             shuffleQueue: false
           }
@@ -135,7 +166,7 @@ window.WatchQueueManager = {
         queue,
         shuffleOriginalOrder: originalOrder,
         settings: {
-          ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}),
+          ...(globalThis.WATCHQUEUE_DEFAULT_SETTINGS || {}),
           ...(state.settings || {}),
           shuffleQueue: true
         }
@@ -161,7 +192,7 @@ window.WatchQueueManager = {
     return WatchQueueStorage.updateState((state) => ({
       ...state,
       settings: {
-        ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}),
+        ...(globalThis.WATCHQUEUE_DEFAULT_SETTINGS || {}),
         ...(state.settings || {}),
         ...(partial || {})
       }
@@ -171,7 +202,7 @@ window.WatchQueueManager = {
   async resetSettings() {
     return WatchQueueStorage.updateState((state) => ({
       ...state,
-      settings: { ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}) }
+      settings: { ...(globalThis.WATCHQUEUE_DEFAULT_SETTINGS || {}) }
     }));
   },
 
@@ -191,7 +222,7 @@ window.WatchQueueManager = {
     }));
   },
 
-  async saveProgress(videoId, lastWatchedSeconds, durationSeconds) {
+  async saveProgress(videoId, lastWatchedSeconds, durationSeconds, metadata) {
     if (!videoId || Number.isNaN(lastWatchedSeconds)) return;
 
     const completed = durationSeconds > 0 && lastWatchedSeconds / durationSeconds >= 0.96;
@@ -201,76 +232,58 @@ window.WatchQueueManager = {
       if (state.settings?.keepTimestamps === false && !completed) return state;
 
       const progressEntry = {
+        ...state.progress[videoId],
+        ...watchQueueHistoryMetadata(metadata),
         lastWatchedSeconds: Math.floor(lastWatchedSeconds),
         durationSeconds: Math.floor(durationSeconds || 0),
         completed,
         updatedAt: Date.now()
       };
 
-      const shouldAutoRemove = completed && state.settings?.autoRemoveWatched;
-
       return {
         ...state,
+        ...mapWatchQueueVideos(state, (item) => item.videoId === videoId ? watchQueueProgressFields(item, progressEntry) : item),
         progress: {
           ...state.progress,
           [videoId]: progressEntry
-        },
-        queue: shouldAutoRemove
-          ? state.queue.filter((item) => item.videoId !== videoId)
-          : state.queue.map((item) =>
-              item.videoId === videoId
-                ? {
-                    ...item,
-                    lastWatchedSeconds: progressEntry.lastWatchedSeconds,
-                    durationSeconds: progressEntry.durationSeconds,
-                    completed: progressEntry.completed
-                  }
-                : item
-            ),
-        playlists: (state.playlists || []).map((playlist) => ({
-          ...playlist,
-          videos: (playlist.videos || []).map((item) =>
-            item.videoId === videoId
-              ? {
-                  ...item,
-                  lastWatchedSeconds: progressEntry.lastWatchedSeconds,
-                  durationSeconds: progressEntry.durationSeconds,
-                  completed: progressEntry.completed
-                }
-              : item
-          )
-        }))
+        }
       };
     });
   },
 
-  async markCompleted(videoId) {
-    return WatchQueueStorage.updateState((state) => ({
-      ...state,
-      queue: state.queue.map((item) =>
-        item.videoId === videoId ? { ...item, completed: true } : item
-      ),
-      progress: {
-        ...state.progress,
-        [videoId]: {
-          ...(state.progress[videoId] || {}),
-          completed: true,
-          updatedAt: Date.now()
-        }
+  async finishPlayback(videoId, { advance, ended, metadata }) {
+    let next = null;
+    await WatchQueueStorage.updateState((state) => {
+      const autoRemove = state.settings.autoRemoveWatched;
+      if (advance && state.queueMode && state.settings.autoNextEnabled !== false) {
+        next = this.getNextVideo(state, videoId, autoRemove);
       }
-    }));
+      if (!ended && !next) return state;
+
+      const entry = { ...state.progress[videoId], ...watchQueueHistoryMetadata(metadata), completed: true, updatedAt: Date.now() };
+      const collections = mapWatchQueueVideos(state, (item) => item.videoId === videoId ? watchQueueProgressFields(item, entry) : item);
+      return {
+        ...state,
+        ...collections,
+        progress: { ...state.progress, [videoId]: entry },
+        queue: autoRemove ? collections.queue.filter((item) => item.videoId !== videoId) : collections.queue,
+        shuffleOriginalOrder: autoRemove ? state.shuffleOriginalOrder?.filter((id) => id !== videoId) ?? null : state.shuffleOriginalOrder
+      };
+    });
+    return next;
   },
 
-  getNextVideo(state, currentVideoId) {
+  getNextVideo(state, currentVideoId, skipCurrent = false) {
     if (!state.queue.length) return null;
     const loop = state.settings?.loopQueue;
+    const isUnwatched = (item) => !(state.progress?.[item.videoId]?.completed ?? item.completed);
     const currentIndex = state.queue.findIndex((item) => item.videoId === currentVideoId);
-    if (currentIndex === -1) return state.queue.find((item) => !item.completed) || state.queue[0] || null;
-    const after = state.queue.slice(currentIndex + 1).find((item) => !item.completed);
+    if (currentIndex === -1) return state.queue.find(isUnwatched) || state.queue[0] || null;
+    const after = state.queue.slice(currentIndex + 1).find(isUnwatched);
     if (after) return after;
     if (loop) {
       // wrap around: first unwatched from the top, otherwise the very first video
-      return state.queue.slice(0, currentIndex).find((item) => !item.completed) || state.queue[0] || null;
+      return state.queue.slice(0, currentIndex).find(isUnwatched) || state.queue.find((item) => !skipCurrent || item.videoId !== currentVideoId) || null;
     }
     return null;
   },
@@ -318,34 +331,45 @@ window.WatchQueueManager = {
     const cleanedTitle = !watchQueueIsBadTitle(video.title) ? watchQueueCleanText(video.title) : "";
     return WatchQueueStorage.updateState((state) => ({
       ...state,
-      queue: state.queue.map((item) =>
-        item.videoId === video.videoId
-          ? {
-              ...item,
-              title: cleanedTitle || item.title,
-              channelName: video.channelName || item.channelName,
-              thumbnailUrl: video.thumbnailUrl || item.thumbnailUrl,
-              durationText: video.durationText || item.durationText,
-              publishedText: video.publishedText || item.publishedText || ""
-            }
-          : item
-      ),
-      playlists: (state.playlists || []).map((playlist) => ({
-        ...playlist,
-        videos: (playlist.videos || []).map((item) =>
-          item.videoId === video.videoId
-            ? {
-                ...item,
-                title: cleanedTitle || item.title,
-                channelName: video.channelName || item.channelName,
-                thumbnailUrl: video.thumbnailUrl || item.thumbnailUrl,
-                durationText: video.durationText || item.durationText,
-                publishedText: video.publishedText || item.publishedText || ""
-              }
-            : item
-        )
-      }))
+      ...mapWatchQueueVideos(state, (item) => item.videoId === video.videoId ? {
+        ...item,
+        title: cleanedTitle || item.title,
+        channelName: video.channelName || item.channelName,
+        thumbnailUrl: video.thumbnailUrl || item.thumbnailUrl,
+        durationText: video.durationText || item.durationText,
+        publishedText: video.publishedText || item.publishedText || ""
+      } : item),
+      progress: cleanedTitle && state.progress[video.videoId] ? {
+        ...state.progress,
+        [video.videoId]: { ...state.progress[video.videoId], ...watchQueueHistoryMetadata(video) }
+      } : state.progress
     }));
+  },
+
+  async importBackup(data) {
+    return WatchQueueStorage.updateState((state) => {
+      const hasNamedQueues = Array.isArray(data.savedQueues);
+      const queue = Array.isArray(data.queue) ? data.queue : state.queue;
+      const savedQueues = hasNamedQueues ? data.savedQueues : state.savedQueues;
+      const activeQueueId = hasNamedQueues
+        ? (savedQueues.some((item) => item.id === data.activeQueueId) ? data.activeQueueId : null)
+        : state.activeQueueId;
+      const shuffleOriginalOrder = hasNamedQueues && Array.isArray(data.shuffleOriginalOrder)
+        ? data.shuffleOriginalOrder
+        : Array.isArray(data.queue) ? null : state.shuffleOriginalOrder;
+      const settings = { ...state.settings, ...data.settings };
+      if (Array.isArray(data.queue)) settings.shuffleQueue = Boolean(shuffleOriginalOrder && settings.shuffleQueue);
+      return {
+        ...state,
+        queue,
+        savedQueues,
+        activeQueueId,
+        shuffleOriginalOrder,
+        playlists: Array.isArray(data.playlists) ? data.playlists : state.playlists,
+        progress: data.progress && typeof data.progress === "object" ? { ...state.progress, ...data.progress } : state.progress,
+        settings
+      };
+    });
   },
 
   async createCustomPlaylist(name, videos = []) {
@@ -483,7 +507,7 @@ window.WatchQueueManager = {
         savedQueues.unshift({ id: `wq_q_default_${Date.now()}`, name: "Default", queue: state.queue, shuffleOriginalOrder: state.shuffleOriginalOrder, createdAt: Date.now(), updatedAt: Date.now() });
       }
       savedQueues.push({ id, name: name || "New queue", queue: [], shuffleOriginalOrder: null, createdAt: Date.now(), updatedAt: Date.now() });
-      return { ...state, savedQueues, activeQueueId: id, queue: [], shuffleOriginalOrder: null, settings: { ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}), ...(state.settings || {}), shuffleQueue: false } };
+      return { ...state, savedQueues, activeQueueId: id, queue: [], shuffleOriginalOrder: null, settings: { ...(globalThis.WATCHQUEUE_DEFAULT_SETTINGS || {}), ...(state.settings || {}), shuffleQueue: false } };
     });
   },
 
@@ -498,7 +522,7 @@ window.WatchQueueManager = {
       // load incoming queue
       const target = savedQueues.find((q) => q.id === queueId);
       if (!target) return { ...state, savedQueues };
-      return { ...state, savedQueues, activeQueueId: queueId, queue: target.queue || [], shuffleOriginalOrder: target.shuffleOriginalOrder || null, settings: { ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}), ...(state.settings || {}), shuffleQueue: false } };
+      return { ...state, savedQueues, activeQueueId: queueId, queue: (target.queue || []).map((item) => watchQueueProgressFields(item, state.progress[item.videoId] || {})), shuffleOriginalOrder: target.shuffleOriginalOrder || null, settings: { ...(globalThis.WATCHQUEUE_DEFAULT_SETTINGS || {}), ...(state.settings || {}), shuffleQueue: false } };
     });
   },
 
@@ -508,7 +532,7 @@ window.WatchQueueManager = {
       // if deleting the active queue, switch to the first remaining or create empty
       if (state.activeQueueId === queueId) {
         const fallback = savedQueues[0];
-        return { ...state, savedQueues, activeQueueId: fallback ? fallback.id : null, queue: fallback ? (fallback.queue || []) : [], shuffleOriginalOrder: fallback ? (fallback.shuffleOriginalOrder || null) : null, settings: { ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}), ...(state.settings || {}), shuffleQueue: false } };
+        return { ...state, savedQueues, activeQueueId: fallback ? fallback.id : null, queue: (fallback?.queue || []).map((item) => watchQueueProgressFields(item, state.progress[item.videoId] || {})), shuffleOriginalOrder: fallback ? (fallback.shuffleOriginalOrder || null) : null, settings: { ...(globalThis.WATCHQUEUE_DEFAULT_SETTINGS || {}), ...(state.settings || {}), shuffleQueue: false } };
       }
       return { ...state, savedQueues };
     });
@@ -527,19 +551,7 @@ window.WatchQueueManager = {
 
   async resetVideoProgress(videoId) {
     if (!videoId) return;
-    return WatchQueueStorage.updateState((state) => {
-      const updatedProgress = { ...state.progress };
-      delete updatedProgress[videoId];
-      return {
-        ...state,
-        progress: updatedProgress,
-        queue: state.queue.map((item) => item.videoId === videoId ? { ...item, lastWatchedSeconds: 0, durationSeconds: item.durationSeconds, completed: false } : item),
-        playlists: (state.playlists || []).map((playlist) => ({
-          ...playlist,
-          videos: (playlist.videos || []).map((item) => item.videoId === videoId ? { ...item, lastWatchedSeconds: 0, completed: false } : item)
-        }))
-      };
-    });
+    return WatchQueueStorage.updateState((state) => forgetWatchQueueProgress(state, (id) => id === videoId));
   },
 
   // ---------- Storage management ----------
@@ -566,7 +578,7 @@ window.WatchQueueManager = {
   },
 
   async clearAllProgress() {
-    return WatchQueueStorage.updateState((state) => ({ ...state, progress: {} }));
+    return WatchQueueStorage.updateState((state) => forgetWatchQueueProgress(state, () => true));
   },
 
   // ---------- Playlist video reorder ----------
@@ -629,25 +641,28 @@ window.WatchQueueManager = {
         ...state,
         savedQueues,
         activeQueueId: newActiveId,
-        queue: activeSlot ? (activeSlot.queue || []) : state.queue,
+        queue: (activeSlot ? (activeSlot.queue || []) : state.queue).map((item) => watchQueueProgressFields(item, state.progress[item.videoId] || {})),
         shuffleOriginalOrder: activeSlot ? (activeSlot.shuffleOriginalOrder || null) : state.shuffleOriginalOrder,
-        settings: { ...(window.WATCHQUEUE_DEFAULT_SETTINGS || {}), ...(state.settings || {}), shuffleQueue: false }
+        settings: { ...(globalThis.WATCHQUEUE_DEFAULT_SETTINGS || {}), ...(state.settings || {}), shuffleQueue: false }
       };
     });
   },
 
   // ---------- Watch history ----------
 
-  async getWatchHistory() {
-    const state = await WatchQueueStorage.getState();
+  getWatchHistory(state) {
+    const metadata = new Map();
+    for (const item of [
+      ...state.queue,
+      ...(state.playlists || []).flatMap((playlist) => playlist.videos || []),
+      ...(state.savedQueues || []).flatMap((queue) => queue.queue || [])
+    ]) {
+      if (!metadata.has(item.videoId) && !watchQueueIsBadTitle(item.title)) metadata.set(item.videoId, item);
+    }
     const entries = Object.entries(state.progress || {})
       .filter(([, entry]) => entry.lastWatchedSeconds > 0 || entry.completed)
       .map(([videoId, entry]) => {
-        // Try to find title info from queue or playlists
-        const queueItem = state.queue.find((v) => v.videoId === videoId);
-        const playlistItem = !queueItem ? (state.playlists || []).flatMap((pl) => pl.videos || []).find((v) => v.videoId === videoId) : null;
-        const savedQueueItem = !queueItem && !playlistItem ? (state.savedQueues || []).flatMap((sq) => sq.queue || []).find((v) => v.videoId === videoId) : null;
-        const meta = queueItem || playlistItem || savedQueueItem || {};
+        const meta = watchQueueIsBadTitle(entry.title) ? metadata.get(videoId) || {} : entry;
         return {
           videoId,
           title: meta.title || `YouTube video ${videoId}`,
@@ -672,14 +687,22 @@ window.WatchQueueManager = {
       else if (period === "day") cutoff = now - 24 * 60 * 60 * 1000;
       else if (period === "week") cutoff = now - 7 * 24 * 60 * 60 * 1000;
       else if (period === "month") cutoff = now - 30 * 24 * 60 * 60 * 1000;
-      else return { ...state, progress: {} }; // "all"
+      else return forgetWatchQueueProgress(state, () => true);
 
-      const prunedProgress = {};
-      for (const [videoId, entry] of Object.entries(state.progress || {})) {
-        if ((entry.updatedAt || 0) < cutoff) continue; // remove old entries
-        prunedProgress[videoId] = entry;
-      }
-      return { ...state, progress: prunedProgress };
+      return forgetWatchQueueProgress(state, (id) => (state.progress[id]?.updatedAt || 0) >= cutoff);
     });
   }
 };
+
+const WatchQueueAsyncFunction = (async () => {}).constructor;
+
+if (typeof window !== "undefined") {
+  for (const [method, operation] of Object.entries(WatchQueueManager)) {
+    if (operation.constructor !== WatchQueueAsyncFunction) continue;
+    WatchQueueManager[method] = async (...args) => {
+      const response = await chrome.runtime.sendMessage({ type: "WATCHQUEUE_STATE_OPERATION", method, args });
+      if (!response?.ok) throw new Error(response?.error || "WatchQueue service worker did not respond");
+      return response.value;
+    };
+  }
+}

@@ -1,3 +1,8 @@
+importScripts("storage.js", "queueManager.js");
+
+// Keep each operation, including bulk adds, together across all YouTube tabs.
+let pendingStateOperation = Promise.resolve();
+
 function cleanText(value) {
   return String(value || "").replace(/\s+/g, " ").trim();
 }
@@ -267,6 +272,17 @@ chrome.action.onClicked.addListener(async (tab) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "WATCHQUEUE_STATE_OPERATION") {
+    const method = Object.hasOwn(WatchQueueManager, message.method) && WatchQueueManager[message.method];
+    if (method?.constructor !== WatchQueueAsyncFunction || !Array.isArray(message.args)) return false;
+    const operation = pendingStateOperation.then(() => method.apply(WatchQueueManager, message.args));
+    pendingStateOperation = operation.catch(() => {});
+    operation.then(
+      (value) => sendResponse({ ok: true, value }),
+      (error) => sendResponse({ ok: false, error: error?.message || "WatchQueue operation failed" })
+    );
+    return true;
+  }
   if (message?.type === "WATCHQUEUE_CLOSE_TAB") {
     if (sender?.tab?.id) chrome.tabs.remove(sender.tab.id);
     sendResponse({ ok: true });
